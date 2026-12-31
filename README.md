@@ -6,6 +6,7 @@ Convert original TOF DICOM slices to an unnormalized `tof.nii.gz`, segment brigh
 - `test_track_tof.py`: automated software correctness checks; it does not produce the dataset results.
 - `test_segment_tof.py`: the requested runnable brain-mask experiment. Despite the `test_` filename, this runs the pipeline on an export, using shared functions from `track_tof.py`.
 - `test_assisted_tof.py`: a second experiment that uses the imperfect exported vessel mask as bounded threshold assistance, with local contrast checks.
+- `analyze_avm_feeders.py`: reviews AVM boundary connections and names candidate vessel territories using the supplied lookup table; it does not establish physiological feeders.
 
 **A single TOF scan does not contain a blood-flow time series.** The animation is geometric propagation from a chosen point, not measured circulation, velocity, arrival time, or confirmed feeding arteries. Its direction comes from your seed choice. Bright structures may include veins, fat, artifacts, or other tissues; slow/in-plane/turbulent blood may have weak signal. This is an exploratory method, not a validated clinical feeder detector.
 
@@ -80,6 +81,7 @@ static/output/
     brain_masked/        # new OR + margin workflow
     unmasked/            # original workflow on the same new export
     vessel_assisted/     # imperfect vessel prior + local contrast
+    avm_candidates/      # AVM contacts, territory evidence, and representative paths
 ```
 
 See [SimpleITK resampling documentation](https://simpleitk.org/doxygen/latest/html/classitk_1_1simple_1_1ResampleImageFilter.html) for reference-image geometry and nearest-neighbor label interpolation.
@@ -139,6 +141,51 @@ Useful controls:
 The inherited `--margin-mm` still controls the separate **brain boundary** margin. All normal seed, target, and intensity options remain available. Use `--vessel-prior` here, not `--vessel-mask` (the latter means an authoritative edited segmentation in the original pipeline).
 
 The background filter uses [SciPy's multidimensional Gaussian filter](https://docs.scipy.org/doc/scipy/reference/generated/scipy.ndimage.gaussian_filter.html). Local/adaptive intensity methods are motivated by varying vessel contrast in TOF; see [A Fast and Fully Automatic Method for Cerebrovascular Segmentation on TOF MRA](https://pmc.ncbi.nlm.nih.gov/articles/PMC3138936/). This script is a simple heuristic experiment, not an implementation or validation of that paper. [Multiscale vesselness](https://examples.itk.org/src/filtering/imagefeature/segmentbloodvessels/documentation) is another possible enhancement, but is not used in this experiment.
+
+## AVM territory and candidate-feeder review
+
+```powershell
+python analyze_avm_feeders.py --input static/export_dca61f5
+```
+
+This reads the completed `vessel_assisted` run, the exported AVM mask, and the vessel territory map/LUT. It does not rerun segmentation or modify the prior results. The completed analysis is in `static/output/export_dca61f5/avm_candidates`. Use a new `--out` for another run.
+
+The actual filenames are `avm_mask.nii.gz`, `vessel_terrytory_mask.nii.gz`, and `vessel_terrytory_mask_SegLUT.json`, under `nii/segmentation`. The correctly spelled `vessel_territory_mask.nii.gz` is also recognized. The AVM uses 0/255. All 15,011 nonzero territory voxels in the original export lie inside its original vessel mask: this is a **sparse labeled-vessel map**, not a complete map of brain perfusion territories. Its assignments may be imperfect. SegLUT dictionary keys are the actual image labels; `source_label` can refer to a different atlas ID and is not used to index this image. The non-arterial `Lateral ventricle right` entry is excluded from candidates.
+
+The algorithm separates AVM overlap from exterior connection evidence:
+
+1. Resample AVM and territory labels to the raw TOF grid using the inverse saved registration and nearest neighbor. Preserve each territory's integer ID. No AVM dilation or vessel-gap filling is performed.
+2. Find segmented vessel voxels inside the AVM. An exterior vessel voxel is a boundary contact only if it is a 26-neighbour of one of those actual inside-vessel voxels. Contact with an AVM-mask voxel containing no segmented vessel is insufficient.
+3. Build a physical-distance graph of **vessels outside the AVM only**. For each territory, allow its own label and unlabeled vessel voxels; block every other named territory. This prevents routes from passing through the nidus or using another labeled artery as a bridge.
+4. Search outward from that label's boundary contacts, to at most **30 mm** along the exterior graph. If a label has no named boundary contact, check paths from unlabeled contacts separately; these cannot qualify as a direct-contact candidate.
+5. A candidate territory needs at least **3 named boundary voxels**, plus **10 labeled exterior support voxels** that lie at least **5 mm** along the graph from the contact set and at least **3 mm** in Euclidean voxel-center distance from the AVM. These are heuristic review thresholds, not clinical cutoffs. Counts aggregate per territory, not per individual artery.
+6. Save one representative path per qualifying territory: choose the farthest qualifying exterior point within the search limit, trace to its nearest contact, and append one neighbouring vessel voxel inside the AVM. The CSV order is exterior-to-AVM for display only; it is not measured flow. Total exported route length includes that final adjacency edge; the 30 mm search limit applies before that edge.
+
+Results with the defaults:
+
+| LUT ID | Supplied territory name | Boundary voxels | External support voxels |
+| --- | --- | ---: | ---: |
+| 22 | Posterior choroidal and thalamoperfurators right | 125 | 50 |
+| 20 | Occipital pars of posterior cerebral artery right | 79 | 69 |
+| 19 | Occipital pars of posterior cerebral artery left | 64 | 78 |
+| 16 | Insular pars of middle cerebral artery right | 17 | 13 |
+
+These are **candidate contacting territories, not confirmed feeding arteries**. Names and sides come from the supplied labels, not independent anatomical identification. A route could follow a draining vein or a false segmentation connection. Counts, path lengths, and table order do not indicate probability or flow contribution.
+
+**Do not overlook label 18, Temporal pars of posterior cerebral artery right:** it has 7,536 AVM-overlap voxels and 286 boundary contacts, but only 4 exterior support voxels meeting the chosen distance criteria. It is reported as `boundary_contact_insufficient_external_support`, not as absent supply. Labels 30, 26, 11, and 5 also have boundary contacts with insufficient qualifying support. Review these, the extent of the AVM mask, label assignments, and segmentation gaps alongside the four qualifying routes.
+
+Start with `candidate_territories.md` for a readable summary and `territory_evidence.csv` for **all** territory labels. `report.json` contains criteria, source paths, counts, and limitations. In 3D Slicer:
+
+- Load `static/output/export_dca61f5/vessel_assisted/tof.nii.gz` as a Volume.
+- Load `avm_tof.nii.gz` and `vessel_territories_tof.nii.gz` from the analysis folder as Segmentations. Match numerical segment values to the SegLUT/CSV names; Slicer may initially show generic names or colors.
+- Add the individual `candidate_path_16.nii.gz`, `candidate_path_19.nii.gz`, `candidate_path_20.nii.gz`, and `candidate_path_22.nii.gz` as Segmentations. Scroll through source slices and inspect their AVM entry points.
+- `avm_boundary_contacts.nii.gz` shows all strict contacts, including unlabeled and insufficient-support ones. `avm_vessel_overlap.nii.gz` shows the actual vessel support inside AVM. `candidate_routes.png` is only a MIP preview.
+
+Each candidate path also has a CSV containing voxel indices, RAS coordinates, geometric length, territory IDs, and whether a point lies inside AVM. Paths may contain unlabeled exterior segments; their fractions are recorded. Other territory IDs are blocked outside the AVM, but the final inside-AVM endpoint can have a different label.
+
+Options: `--tracking-dir`, `--avm-mask`, `--territory-mask`, `--territory-lut`, `--alignment-transform`, `--masks-in-tof-space`, `--min-contact-voxels`, `--min-support-voxels`, `--min-path-mm`, `--max-path-mm`, and `--min-outside-mm`. Changing masks or these thresholds can change the candidate list. A missing route does not exclude a feeder; limited scan coverage, weak TOF signal, mask gaps, and atlas errors can all remove evidence.
+
+Static TOF anatomy cannot provide the arterial/venous phase separation needed to confirm these roles; see the [comparison of time-resolved MRA with TOF in AVM/dAVF](https://pmc.ncbi.nlm.nih.gov/articles/PMC5036458/). The graph search uses [SciPy multi-source Dijkstra](https://docs.scipy.org/doc/scipy/reference/generated/scipy.sparse.csgraph.dijkstra.html). This heuristic is an anatomical review aid, not a validated feeder-identification method.
 
 ## What was found in this export
 
@@ -217,4 +264,4 @@ The edited mask must contain only 0/1 and match the raw TOF shape and affine exa
 - [3D cerebrovascular segmentation combining fuzzy vessel enhancement and level-sets (2013)](https://www.sciencedirect.com/science/article/pii/S0730725X12002846): malformed/small TOF vessels require more than simple brightness classification; enhancement and segmentation remain imperfect. This script implements a simpler, manually reviewable baseline, not that paper's algorithm.
 - [NiBabel DICOM orientation explanation](https://nipy.org/nibabel/dicom/dicom_orientation.html): array-axis, pixel-spacing, and patient-coordinate conventions used by the converter.
 
-Run correctness checks with `python -m unittest -v test_track_tof`. They cover oblique sorting, unequal pixel spacing, RAS coordinates, rescale precision, duplicate/missing slices, hysteresis, physical graph distances, disconnected paths, point selection, ROI-restricted thresholds/connectivity, nearest-neighbor label selection with an inverse transform and flipped axes, physical-mm dilation, rejection of unsupported prior patches, bounded prior assistance, and display-window independence. These are software checks, not validation of medical accuracy.
+Run correctness checks with `python -m unittest -v test_track_tof`. They cover oblique sorting, unequal pixel spacing, RAS coordinates, rescale precision, duplicate/missing slices, hysteresis, physical graph distances, disconnected paths, point selection, ROI-restricted thresholds/connectivity, nearest-neighbor label selection with an inverse transform and flipped axes, physical-mm dilation, rejection of unsupported prior patches, bounded prior assistance, display-window independence, preserved territory IDs, blocked cross-territory paths, absence of AVM-interior shortcuts, and rejection of AVM contacts across missing vessel voxels. These are software checks, not validation of medical accuracy.

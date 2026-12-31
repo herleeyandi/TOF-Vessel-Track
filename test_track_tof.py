@@ -205,6 +205,65 @@ class TrackingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             window_image(raw, roi, center=100, width=0)
 
+    def test_avm_routes_do_not_cross_other_territories_or_avm_interior(self):
+        from analyze_avm_feeders import analyze_contacts
+        vessels = np.zeros((24, 7, 7), bool)
+        vessels[1:22, 3, 3] = True
+        avm = np.zeros(vessels.shape, bool)
+        avm[1:5, 2:5, 2:5] = True
+        territories = np.zeros(vessels.shape, np.uint16)
+        territories[5:11, 3, 3] = 1
+        territories[11:22, 3, 3] = 2  # reachable only through another named territory
+        territories[2:4, 3, 3] = 3  # AVM overlap alone cannot establish a candidate
+        territories[4, 3, 3] = 31
+        lut = {1: {'name': 'Anterior cerebral artery left', 'source_label': 100},
+               2: {'name': 'Anterior cerebral artery right'},
+               3: {'name': 'Basilar right'}, 31: {'name': 'Lateral ventricle right'}}
+        rows, routes, contacts = analyze_contacts(
+            vessels, avm, territories, np.diag([0.5, 1., 1.5, 1.]), lut,
+            min_contact_voxels=1, min_support_voxels=1, min_path_mm=1,
+            max_path_mm=10, min_outside_mm=0.5)
+        by_id = {row['label']: row for row in rows}
+        self.assertEqual(set(routes), {1})
+        self.assertEqual(by_id[3]['status'], 'avm_overlap_only')
+        self.assertEqual(by_id[31]['status'], 'excluded_nonarterial_label')
+        self.assertEqual(by_id[2]['external_support_voxels'], 0)
+        path = routes[1]
+        self.assertTrue(vessels[tuple(path.T)].all())
+        self.assertFalse(avm[tuple(path[:-1].T)].any())
+        self.assertTrue(avm[tuple(path[-1])])
+        self.assertTrue(contacts[tuple(path[-2])])
+        self.assertTrue((territories[tuple(path[:-1].T)] == 1).all())
+
+    def test_avm_mask_does_not_fill_a_vessel_gap(self):
+        from analyze_avm_feeders import analyze_contacts
+        vessels = np.zeros((16, 5, 5), bool)
+        vessels[1:5, 2, 2] = True
+        vessels[6:14, 2, 2] = True  # gap at x=5
+        avm = np.zeros(vessels.shape, bool)
+        avm[:6] = True  # includes gap, but cannot turn gap into vessel evidence
+        territories = vessels.astype(np.uint16)
+        rows, routes, contacts = analyze_contacts(vessels, avm, territories, np.eye(4),
+            {1: {'name': 'Posterior cerebral artery right'}}, min_contact_voxels=1,
+            min_support_voxels=1, min_path_mm=1, max_path_mm=10, min_outside_mm=1)
+        self.assertFalse(contacts.any())
+        self.assertFalse(routes)
+        self.assertEqual(rows[0]['status'], 'avm_overlap_only')
+
+    def test_territory_resampling_keeps_original_integer_ids(self):
+        import SimpleITK as sitk
+        from analyze_avm_feeders import resample_labels
+        with tempfile.TemporaryDirectory() as temp:
+            original = np.array([0, 18, 22, 31], np.uint16).reshape(1, 1, 4)
+            path = Path(temp) / 'territory.nii.gz'
+            sitk.WriteImage(sitk.GetImageFromArray(original), str(path))
+            reference = sitk.Image([13, 1, 1], sitk.sitkUInt16)
+            reference.SetSpacing((0.25, 1., 1.))
+            sampled = resample_labels(path, reference, sitk.Transform(3, sitk.sitkIdentity))
+            self.assertEqual(sampled.shape, (13, 1, 1))
+            np.testing.assert_array_equal(sampled[::4, 0, 0], original.ravel())
+            self.assertTrue(np.isin(sampled, [0, 18, 22, 31]).all())
+
 
 if __name__ == '__main__':
     unittest.main()

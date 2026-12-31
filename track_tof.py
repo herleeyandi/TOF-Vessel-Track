@@ -141,7 +141,7 @@ def select_point(mask, affine, ras, max_snap_mm):
     return tuple(points[nearest]), float(distances[nearest])
 
 
-def geometric_distances(mask, affine, seed):
+def build_vessel_graph(mask, affine):
     """26-neighbour voxel graph; edge weights are physical distance in mm."""
     points = np.argwhere(mask)
     ids = np.full(mask.shape, -1, np.int32)
@@ -163,6 +163,11 @@ def geometric_distances(mask, affine, seed):
     graph = coo_matrix((np.concatenate(weights),
                         (np.concatenate(rows), np.concatenate(cols))),
                        shape=(len(points), len(points))).tocsr()
+    return points, graph, ids
+
+
+def geometric_distances(mask, affine, seed):
+    points, graph, ids = build_vessel_graph(mask, affine)
     distances, previous = dijkstra(graph, directed=False, indices=int(ids[seed]),
                                    return_predecessors=True)
     return points, distances, previous, ids
