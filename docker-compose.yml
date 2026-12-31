@@ -1,0 +1,12 @@
+name: tof-vessel-studio
+services:
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${VIEWER_PORT:-5173}:80"
+    environment:
+      BACKEND_PORT: "${BACKEND_PORT:-8765}"
+      VIEWER_API_TOKEN: "${VIEWER_API_TOKEN:?Run start.ps1 to create the local API token}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

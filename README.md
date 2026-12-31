@@ -1,6 +1,44 @@
 # TOF vessel tracking baseline
 
-Convert original TOF DICOM slices to an unnormalized `tof.nii.gz`, segment bright connected structures, and visualize progression along those structures. No training or web server.
+Convert original TOF DICOM slices to an unnormalized `tof.nii.gz`, segment bright connected structures, and visualize progression along those structures. Use the Python scripts directly or the local 3D web viewer.
+
+## Local 3D viewer
+
+Start Docker Desktop, then run this single launcher from PowerShell:
+
+```powershell
+.\start.ps1
+```
+
+Open **http://localhost:5173**. If PowerShell blocks local scripts, invoke `powershell -ExecutionPolicy Bypass -File .\start.ps1` for this launch. Stop both services with:
+
+```powershell
+.\start.ps1 -Stop
+```
+
+The React + Tailwind + Niivue frontend builds with Node inside Docker and is served by Nginx. The FastAPI backend and computation scripts run on Windows using `C:\ProgramData\anaconda3\envs\newpc\python.exe`; there is no backend container. The launcher installs missing Python requirements only when needed, starts the API, and runs `docker compose up --build -d`. To use a different environment or ports:
+
+```powershell
+.\start.ps1 -Python C:\path\to\envs\newpc\python.exe -Port 5174 -BackendPort 8766
+```
+
+The interface follows the reference application's dark purple styling and step controls. The reference repository was read only.
+
+1. Select an **Export folder** and **Saved experiment**. Existing exports under `static/` are discovered automatically; territory-analysis runs are preferred. **Browse export folder** imports another complete web export into a new folder under `static/`, preserving its `dicoms/`, segmentation, and registration files.
+2. Choose an **Algorithm**, adjust propagation steps, brain margin, and local contrast if applicable, then **Compute new experiment**. The default is **Territory-assisted + AVM candidates** when its masks exist. This runs vessel-prior refinement followed by territory-contact analysis. Each computation writes new timestamped folders under `static/output/<export>/` and opens its result automatically. Progress and logs appear below the compute button.
+3. Drag the **3D** view to rotate; scroll to zoom. **Slices + 3D** and **Axial** allow source-slice inspection. Window, level, gamma, and **Bright vessels** adjust display without changing the saved raw intensities or segmentation.
+4. Toggle **TOF anatomy**, **Refined vessels**, **AVM**, **DKT atlas**, **Arterial territories**, **Vessel territories**, candidate paths, and **Propagation** independently. Each has an opacity slider. Expand an atlas/territory layer to search its LUT names and hide individual labels. Optional layers load when enabled. Candidate cards reveal their representative paths.
+5. Use play/pause, first/previous/next/last, or the timeline to display `propagation_steps.nii.gz`. Loop and steps/second control playback. Orange marks the cumulatively reached vessel mask; cyan shows the vessel segmentation. The distance is geometric distance from the seed, **not elapsed physiological time**. The camera button saves a viewer PNG.
+
+Masks are resampled onto the raw TOF grid with the inverse saved registration and nearest-neighbor interpolation. Display caches live under `static/output/<export>/.viewer_cache/<run>/`; missing registration produces an explicit warning instead of guessing alignment. Atlas IDs and names come from the export's SegLUT files. A single static TOF cannot establish actual flow direction or confirm feeding versus draining vessels.
+
+The frontend is published on localhost only. Nginx proxies API calls to the host Python service using a generated token in the ignored `.env` file. Runtime logs and the backend PID are in `.viewer/`; medical data, display caches, and outputs remain under the ignored `static/` tree. Keep Docker Desktop running while using the viewer. `docker compose` controls the frontend; `start.ps1` also manages the host Python backend.
+
+Check the backend and algorithms with:
+
+```powershell
+& C:/ProgramData/anaconda3/envs/newpc/python.exe -m unittest -v backend.test_api test_track_tof
+```
 
 - `track_tof.py`: the original conversion and tracking pipeline.
 - `test_track_tof.py`: automated software correctness checks; it does not produce the dataset results.
