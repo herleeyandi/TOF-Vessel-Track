@@ -1,6 +1,7 @@
 """Geometry/intensity and graph correctness checks; these do not validate clinical accuracy."""
 import tempfile
 import unittest
+import json
 from pathlib import Path
 
 import nibabel as nib
@@ -99,6 +100,64 @@ class TrackingTests(unittest.TestCase):
             select_point(mask, affine, [-50, 0, 0], 2)
         with self.assertRaisesRegex(ValueError, 'No candidate vessel'):
             select_point(mask, affine, [0, 0, 0], 0.1)
+
+    def test_roi_restricts_threshold_population_and_connectivity(self):
+        volume = np.full((9, 9, 9), 10000, np.float32)
+        roi = np.zeros(volume.shape, bool)
+        roi[2:6, 2, 2] = True
+        volume[roi] = [200, 100, 100, 100]
+        mask, info = segment(volume, low_percentile=1, high_percentile=99,
+                             min_voxels=3, roi=roi)
+        np.testing.assert_array_equal(mask, roi)
+        self.assertLess(info['high'], 201)  # exterior bright tissue cannot set the threshold
+        # An exterior bridge must not connect an interior low-only island to a seed.
+        roi[7, 2, 2] = True
+        volume[7, 2, 2] = 100
+        mask, _ = segment(volume, low=90, high=150, min_voxels=1, roi=roi)
+        self.assertFalse(mask[7, 2, 2])
+        self.assertFalse(mask[6, 2, 2])
+
+    def test_mask_resampling_labels_and_inverse_transform(self):
+        import SimpleITK as sitk
+        from test_segment_tof import resample_selected_labels
+        with tempfile.TemporaryDirectory() as temp:
+            values = np.zeros((5, 5, 5), np.uint8)
+            values[2, 2, 2] = 1
+            values[2, 1, 4] = 2  # DKT foreground, but not brain class 1
+            values[2, 4, 2] = 9  # named background in this test atlas LUT
+            image = sitk.GetImageFromArray(values)
+            image.SetSpacing((2., 2., 2.))
+            image.SetOrigin((-2., 0., 0.))
+            path = Path(temp) / 'atlas.nii.gz'
+            sitk.WriteImage(image, str(path))
+            path.with_name('atlas_SegLUT.json').write_text(
+                json.dumps({'labels': {'0': {'name': 'Unknown'}, '9': {'name': 'BG'}}}))
+            reference = sitk.Image([9, 9, 5], sitk.sitkUInt8)
+            reference.SetOrigin((8., 0., 0.))
+            reference.SetDirection((-1., 0., 0., 0., 1., 0., 0., 0., 1.))
+            reference.SetSpacing((1., 1., 2.))
+            registration = sitk.TranslationTransform(3, (1., 0., 0.))
+            brain, _ = resample_selected_labels(path, reference, registration.GetInverse(), brain=True)
+            atlas, info = resample_selected_labels(path, reference, registration.GetInverse())
+            self.assertEqual(brain.shape, (9, 9, 5))
+            self.assertTrue(brain[5, 4, 2])  # source LPS x=2 -> raw x=3 -> flipped index=5
+            self.assertFalse(brain[1, 2, 2])
+            self.assertTrue(atlas[1, 2, 2])  # class 2 is kept in atlas
+            self.assertFalse(atlas[5, 8, 2])  # named background excluded
+            self.assertEqual(info['excluded_labels'], [0, 9])
+            self.assertFalse(atlas[0, 0, 0])
+            self.assertTrue((brain | atlas)[1, 2, 2])
+
+    def test_dilation_uses_physical_mm(self):
+        from test_segment_tof import dilate_mm
+        mask = np.zeros((13, 9, 5), bool)
+        mask[6, 4, 2] = True
+        margin = dilate_mm(mask, [0.5, 1., 3.], 2.)
+        self.assertTrue(margin[10, 4, 2])  # four x voxels = 2 mm
+        self.assertTrue(margin[6, 6, 2])   # two y voxels = 2 mm
+        self.assertFalse(margin[6, 4, 3])  # one z voxel = 3 mm
+        self.assertFalse(margin[10, 6, 2])  # diagonal outside Euclidean radius
+        np.testing.assert_array_equal(dilate_mm(mask, [0.5, 1., 3.], 0), mask)
 
 
 if __name__ == '__main__':

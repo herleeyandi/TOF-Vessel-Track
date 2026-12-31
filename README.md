@@ -1,6 +1,10 @@
 # TOF vessel tracking baseline
 
-Convert original TOF DICOM slices to an unnormalized `tof.nii.gz`, segment bright connected structures, and visualize progression along those structures. One script, no training or web server.
+Convert original TOF DICOM slices to an unnormalized `tof.nii.gz`, segment bright connected structures, and visualize progression along those structures. No training or web server.
+
+- `track_tof.py`: the original conversion and tracking pipeline.
+- `test_track_tof.py`: automated software correctness checks; it does not produce the dataset results.
+- `test_segment_tof.py`: the requested runnable brain-mask experiment. Despite the `test_` filename, this runs the pipeline on an export, using shared functions from `track_tof.py`.
 
 **A single TOF scan does not contain a blood-flow time series.** The animation is geometric propagation from a chosen point, not measured circulation, velocity, arrival time, or confirmed feeding arteries. Its direction comes from your seed choice. Bright structures may include veins, fat, artifacts, or other tissues; slow/in-plane/turbulent blood may have weak signal. This is an exploratory method, not a validated clinical feeder detector.
 
@@ -18,13 +22,65 @@ The working environment found on this machine can also be invoked directly:
 & C:/ProgramData/anaconda3/envs/newpc/python.exe track_tof.py
 ```
 
-Defaults: input `static/export_565cbd4/dicoms`, output `static/tof_tracking`. The first run has already been generated there. To rerun, use a new folder:
+Defaults: input `static/export_565cbd4/dicoms`, output `static/output/export_565cbd4/unmasked`. The first run has been moved there. To rerun, use a new folder:
 
 ```powershell
-python track_tof.py --out static/tof_run2
+python track_tof.py --out static/output/export_565cbd4/unmasked_run2
 ```
 
-Output folders must be empty to avoid mixing old paths and new segmentations. `requirements.txt` lists the five libraries; all are available in the environment above. For another environment, install only if needed: `python -m pip install -r requirements.txt`.
+Output folders must be empty to avoid mixing old paths and new segmentations. `requirements.txt` lists the libraries, including SimpleITK for mask resampling; all are available in the environment above. For another environment, install only if needed: `python -m pip install -r requirements.txt`.
+
+## Brain-restricted tracking
+
+```powershell
+python test_segment_tof.py --input static/export_dca61f5
+```
+
+Or use `& C:/ProgramData/anaconda3/envs/newpc/python.exe test_segment_tof.py` on this machine. The completed run is in `static/output/export_dca61f5/brain_masked`. For another run with a different margin:
+
+```powershell
+python test_segment_tof.py --input static/export_dca61f5 --margin-mm 3 --out static/output/export_dca61f5/brain_margin3
+```
+
+The new export's actual files are `nii/segmentation/brain_mask.nii.gz` and `nii/segmentation/match_dkt_basic.nii.gz`. The script also recognizes `process/segmentation` and the alternate name `match_basic_dkt.nii.gz`.
+
+1. Select **brain label 1**. The supplied brain mask contains labels 0, 1, 2, 3; it must not be treated as simply `> 0`. Class 1 overlaps about 97% of the nonzero atlas region, consistent with the requested brain selection.
+2. Select **all atlas labels except 0**, also excluding any labels explicitly named `BG`, `Background`, or `Unknown` in its sibling `_SegLUT.json`. In this export the only excluded atlas label is 0 (`Unknown`).
+3. Resample both selected binary masks onto the **original TOF grid** using SimpleITK nearest neighbor, with zero outside the source field. The T2-space masks are 512 × 512 × 26 at 0.5078 × 0.5078 × 3 mm; raw TOF is 512 × 512 × 52 at 0.5078 × 0.5078 × 1.5 mm. Matching array dimensions alone would not align them.
+4. The saved `nii/allign/transform/tof.tfm` maps aligned T2 coordinates to original TOF coordinates. Its **inverse** maps each output TOF sampling point back into the mask's space. The saved forward transform was checked against the exported aligned TOF and reproduces it exactly. The raw TOF intensities are not resampled.
+5. Combine the resampled masks with **OR**, then dilate by a Euclidean **2 mm** radius by default. This accounts for unequal voxel spacing and is clipped to the TOF field of view.
+6. Run the same segmentation and tracing inside that ROI. Percentiles use positive intensities inside the ROI only. The ROI is applied **before** connected-component segmentation, so exterior structures cannot bridge interior vessel components. A supplied `--vessel-mask` is also intersected with the ROI.
+
+For this run the union contains 2,328,002 voxels, the 2 mm margin expands it to 2,560,359 voxels, and the default thresholds 82/103 produce 24,488 candidate vessel voxels. These values are specific to this export and do not measure segmentation accuracy.
+
+Additional files, all on the raw TOF grid:
+
+| File | Meaning |
+| --- | --- |
+| `brain_class1_tof.nii.gz` | Resampled brain class 1 |
+| `atlas_foreground_tof.nii.gz` | Resampled non-background atlas |
+| `brain_union.nii.gz` | OR of the two masks before dilation |
+| `brain_roi.nii.gz` | Union plus the requested margin |
+| `tof_brain.nii.gz` | Original intensity values inside the ROI, zero outside |
+| `brain_mask_preview.png` | Source-slice overlays: cyan union, yellow margin |
+
+The usual `tof.nii.gz`, `vessels.nii.gz`, `connected_vessels.nii.gz`, distance map, progression NIfTI/GIF, and report are in the same run folder. Open `brain_mask_preview.png` to check mask alignment, then load `tof_brain.nii.gz` as a Volume and `vessels.nii.gz` as a Segmentation in Slicer. Use `tof.nii.gz` with `brain_roi.nii.gz` to inspect excluded boundary anatomy. The preview and GIF use the brain-restricted image as their background.
+
+All tracking options, including `--seed-ras`, `--target-ras`, `--low`, `--high`, and `--frames`, work with the new script. `--brain-mask` and `--atlas-mask` override mask paths. `--alignment-transform` must have the same aligned-space-to-original-TOF direction described above. Only use `--masks-in-tof-space` when the masks already share raw TOF **physical space**; it still resamples different voxel grids. Resampling does not estimate a missing registration.
+
+Results are grouped under one output root:
+
+```text
+static/output/
+  export_565cbd4/
+    unmasked/            # previous main results, moved intact
+    verification_route/  # previous software-only route test
+  export_dca61f5/
+    brain_masked/        # new OR + margin workflow
+    unmasked/            # original workflow on the same new export
+```
+
+See [SimpleITK resampling documentation](https://simpleitk.org/doxygen/latest/html/classitk_1_1simple_1_1ResampleImageFilter.html) for reference-image geometry and nearest-neighbor label interpolation.
 
 ## What was found in this export
 
@@ -48,7 +104,7 @@ This keeps the method understandable. A future vesselness filter could suppress 
 
 ## Open and inspect the results
 
-First open `static/tof_tracking/preview.png` and `propagation.gif` in an image viewer. Both are source-plane maximum-intensity projections; projection overlap can hide false connections. They do not replace slice review.
+First open `preview.png` and `propagation.gif` in the relevant `static/output/<export>/<run>/` folder. Both are source-plane maximum-intensity projections; projection overlap can hide false connections. They do not replace slice review.
 
 For proper spatial review, use [3D Slicer](https://www.slicer.org/):
 
@@ -77,7 +133,7 @@ print('target RAS:', p)
 Insert those six numbers into this template (replace the uppercase placeholders):
 
 ```text
-python track_tof.py --out static/tof_route --seed-ras R A S --target-ras R A S
+python track_tof.py --out static/output/export_565cbd4/route --seed-ras R A S --target-ras R A S
 ```
 
 The optional outputs are `candidate_path.nii.gz` and `candidate_path.csv` (voxel indices, RAS coordinates, and accumulated mm). No route can cross a mask gap. An unreachable target fails instead of inventing a connection; absence of a route does not prove absence of a feeder. Even a successful route needs source-slice review.
@@ -85,13 +141,13 @@ The optional outputs are `candidate_path.nii.gz` and `candidate_path.csv` (voxel
 For a stricter intensity starting point, for example:
 
 ```powershell
-python track_tof.py --low 168 --high 200 --out static/tof_stricter
+python track_tof.py --low 168 --high 200 --out static/output/export_565cbd4/stricter
 ```
 
 Raising thresholds can reduce false positives and disconnect real weak vessels. Lowering them can restore continuity and merge tissue/vessels incorrectly. For more reliable tracing, correct the mask in Slicer, export only the vessel segment as a binary NIfTI labelmap using `tof` as its reference geometry, then use:
 
 ```text
-python track_tof.py --vessel-mask static/reviewed_vessels.nii.gz --out static/tof_reviewed --seed-ras R A S --target-ras R A S
+python track_tof.py --vessel-mask static/reviewed_vessels.nii.gz --out static/output/export_565cbd4/reviewed --seed-ras R A S --target-ras R A S
 ```
 
 The edited mask must contain only 0/1 and match the raw TOF shape and affine exactly. It replaces threshold segmentation. Do not substitute a mask in a separately registered T2/web-export space without checking alignment.
@@ -103,4 +159,4 @@ The edited mask must contain only 0/1 and match the raw TOF shape and affine exa
 - [3D cerebrovascular segmentation combining fuzzy vessel enhancement and level-sets (2013)](https://www.sciencedirect.com/science/article/pii/S0730725X12002846): malformed/small TOF vessels require more than simple brightness classification; enhancement and segmentation remain imperfect. This script implements a simpler, manually reviewable baseline, not that paper's algorithm.
 - [NiBabel DICOM orientation explanation](https://nipy.org/nibabel/dicom/dicom_orientation.html): array-axis, pixel-spacing, and patient-coordinate conventions used by the converter.
 
-Run correctness checks with `python -m unittest -v test_track_tof`. They cover oblique sorting, unequal pixel spacing, RAS coordinates, rescale precision, duplicate/missing slices, hysteresis, physical graph distances, disconnected paths, and point selection. These are software checks, not validation of medical accuracy.
+Run correctness checks with `python -m unittest -v test_track_tof`. They cover oblique sorting, unequal pixel spacing, RAS coordinates, rescale precision, duplicate/missing slices, hysteresis, physical graph distances, disconnected paths, point selection, ROI-restricted thresholds/connectivity, nearest-neighbor label selection with an inverse transform and flipped axes, and physical-mm dilation. These are software checks, not validation of medical accuracy.

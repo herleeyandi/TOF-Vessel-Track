@@ -102,24 +102,28 @@ def save_nifti(path, data, affine, description):
 
 
 def segment(volume, low=None, high=None, low_percentile=99, high_percentile=99.5,
-            min_voxels=20):
-    positive = volume[volume > 0]
+            min_voxels=20, roi=None):
+    allowed = np.ones(volume.shape, bool) if roi is None else np.asarray(roi, dtype=bool)
+    if allowed.shape != volume.shape:
+        raise ValueError('ROI must match the TOF grid.')
+    positive = volume[(volume > 0) & allowed]
     if positive.size == 0 or np.ptp(positive) == 0:
         raise ValueError('No intensity contrast for segmentation.')
     low = float(np.percentile(positive, low_percentile) if low is None else low)
     high = float(np.percentile(positive, high_percentile) if high is None else high)
     if not np.isfinite([low, high]).all() or not 0 < low <= high:
         raise ValueError('Thresholds must satisfy 0 < low <= high, in raw intensity units.')
-    labels, _ = ndi.label(volume >= low, structure=CONNECTIVITY)
+    labels, _ = ndi.label((volume >= low) & allowed, structure=CONNECTIVITY)
     sizes = np.bincount(labels.ravel())
     keep = np.zeros(len(sizes), bool)
-    keep[np.unique(labels[volume >= high])] = True
+    keep[np.unique(labels[(volume >= high) & allowed])] = True
     keep &= sizes >= min_voxels
     keep[0] = False
     mask = keep[labels]
     if not mask.any():
         raise ValueError('Empty candidate mask; inspect the TOF and adjust thresholds.')
     return mask, {'low': low, 'high': high, 'min_voxels': min_voxels,
+                  'threshold_population': 'positive voxels inside ROI' if roi is not None else 'all positive voxels',
                   'components': int(keep.sum()), 'voxels': int(mask.sum())}
 
 
@@ -189,10 +193,12 @@ def preview(out, volume, mask, progression):
                    duration=150, loop=0)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def build_parser(description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--dicoms', type=Path, default=Path('static/export_565cbd4/dicoms'))
-    parser.add_argument('--out', type=Path, default=Path('static/tof_tracking'))
+    parser.add_argument('--out', type=Path,
+                        help='Default: static/output/<input-folder>/<run-name>. Must be empty.')
+    parser.set_defaults(run_name='unmasked')
     parser.add_argument('--list-series', action='store_true')
     parser.add_argument('--series-uid', help='Required if multiple original TOF series exist.')
     parser.add_argument('--low', type=float, help='Lower hysteresis threshold in raw intensity units.')
@@ -208,7 +214,15 @@ def main():
     parser.add_argument('--snap-mm', type=float, default=2,
                         help='Maximum point-to-mask snapping distance (default 2 mm).')
     parser.add_argument('--frames', type=int, default=24)
-    args = parser.parse_args()
+    return parser
+
+
+def prepare_run(args, parser):
+    """Validate options, select the DICOM series, and write raw TOF once."""
+    if args.out is None:
+        source = args.dicoms.resolve()
+        export_name = source.parent.name if source.name.lower() == 'dicoms' else source.name
+        args.out = Path('static/output') / export_name / args.run_name
     if not (0 < args.low_percentile <= args.high_percentile <= 100):
         parser.error('Percentiles must satisfy 0 < low <= high <= 100.')
     if args.frames < 2 or args.min_voxels < 1 or not np.isfinite(args.snap_mm) or args.snap_mm < 0:
@@ -239,6 +253,11 @@ def main():
     print('Converting original TOF slices...', flush=True)
     volume, affine = convert_series(entries)
     save_nifti(args.out / 'tof.nii.gz', volume, affine, 'TOF modality intensities; no normalization')
+    return volume, affine, entries
+
+
+def run_tracking(args, volume, affine, entries, roi=None, roi_report=None):
+    """Shared tracking pipeline; an optional ROI constrains segmentation before graph building."""
     if args.vessel_mask:
         edited = nib.load(args.vessel_mask)
         if edited.shape != volume.shape or not np.allclose(edited.affine, affine, atol=1e-4):
@@ -247,10 +266,14 @@ def main():
         if not np.isin(edited_data, [0, 1]).all() or not edited_data.any():
             raise ValueError('Edited mask must be nonempty and binary (0/1).')
         mask = edited_data.astype(bool)
+        if roi is not None:
+            mask &= roi
+        if not mask.any():
+            raise ValueError('No edited vessel voxels remain inside the ROI.')
         segmentation = {'method': 'user supplied mask', 'voxels': int(mask.sum())}
     else:
         mask, segmentation = segment(volume, args.low, args.high, args.low_percentile,
-                                     args.high_percentile, args.min_voxels)
+                                     args.high_percentile, args.min_voxels, roi=roi)
     save_nifti(args.out / 'vessels.nii.gz', mask.astype(np.uint8), affine, 'Candidate bright vessels; unvalidated segmentation')
     print('Segmentation:', segmentation, flush=True)
     labels, _ = ndi.label(mask, structure=CONNECTIVITY)
@@ -304,7 +327,7 @@ def main():
         progression[..., k] = connected & (distance_map <= level + 1e-4)
     save_nifti(args.out / 'propagation_steps.nii.gz', progression, affine,
                'Synthetic geometric propagation; steps NOT seconds; NOT blood flow')
-    preview(args.out, volume, mask, progression)
+    preview(args.out, volume if roi is None else np.where(roi, volume, 0), mask, progression)
     report = {
         'meaning': 'Research baseline. Geometric connectivity, NOT measured flow or feeder diagnosis.',
         'series_description': str(getattr(entries[0][1], 'SeriesDescription', '')),
@@ -313,6 +336,7 @@ def main():
         'raw_intensity_range': [float(volume.min()), float(volume.max())],
         'intensity_handling': 'DICOM modality LUT/slope/intercept only; float32, no normalization',
         'segmentation': segmentation, 'seed_mode': seed_mode,
+        'region_of_interest': roi_report,
         'seed_ijk': [int(v) for v in seed], 'seed_ras_mm': seed_world.tolist(),
         'seed_snap_mm': snap, 'connected_voxels': int(connected.sum()),
         'candidate_route': route_info, 'propagation_distance_levels_mm': levels.tolist(),
@@ -322,6 +346,14 @@ def main():
     (args.out / 'report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     print('Done:', args.out.resolve())
     print('Open tof.nii.gz with vessels.nii.gz in 3D Slicer; propagation.gif is a geometric demo.')
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    loaded = prepare_run(args, parser)
+    if loaded is not None:
+        run_tracking(args, *loaded)
 
 
 if __name__ == '__main__':
