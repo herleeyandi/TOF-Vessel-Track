@@ -256,9 +256,19 @@ def prepare_run(args, parser):
     return volume, affine, entries
 
 
-def run_tracking(args, volume, affine, entries, roi=None, roi_report=None):
+def run_tracking(args, volume, affine, entries, roi=None, roi_report=None,
+                 segmentation_result=None):
     """Shared tracking pipeline; an optional ROI constrains segmentation before graph building."""
-    if args.vessel_mask:
+    if segmentation_result is not None:
+        supplied_mask, segmentation = segmentation_result
+        if supplied_mask.shape != volume.shape or not np.isin(supplied_mask, [0, 1]).all():
+            raise ValueError('Prepared segmentation must be binary and match the raw TOF grid.')
+        mask = np.asarray(supplied_mask, dtype=bool).copy()
+        if roi is not None:
+            mask &= roi
+        if not mask.any():
+            raise ValueError('Prepared segmentation is empty inside the ROI.')
+    elif args.vessel_mask:
         edited = nib.load(args.vessel_mask)
         if edited.shape != volume.shape or not np.allclose(edited.affine, affine, atol=1e-4):
             raise ValueError('Edited mask must use the exact raw TOF shape and RAS affine.')

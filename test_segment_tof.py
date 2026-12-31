@@ -92,11 +92,8 @@ def mask_preview(out, raw, union, margin):
     canvas.save(out / 'brain_mask_preview.png')
 
 
-def prepare_brain_roi(args, volume, affine):
-    brain_path = args.brain_mask or find_mask(args.input, ('brain_mask.nii.gz',))
-    atlas_path = args.atlas_mask or find_mask(args.input, ('match_dkt_basic.nii.gz',
-                                                         'match_basic_dkt.nii.gz'))
-    reference = sitk.ReadImage(str(args.out / 'tof.nii.gz'))
+def get_mask_transform(args):
+    """Return the output-TOF to input-mask sampling transform and its provenance."""
     if args.masks_in_tof_space:
         output_to_input = sitk.Transform(3, sitk.sitkIdentity)
         transform_info = {'mode': 'identity; masks explicitly declared in raw TOF physical space'}
@@ -113,6 +110,15 @@ def prepare_brain_roi(args, volume, affine):
                           'saved_direction': 'aligned T2 physical LPS -> raw TOF physical LPS',
                           'resampling_direction': 'raw TOF physical LPS -> aligned T2 physical LPS',
                           'used_inverse': True}
+    return output_to_input, transform_info
+
+
+def prepare_brain_roi(args, volume, affine):
+    brain_path = args.brain_mask or find_mask(args.input, ('brain_mask.nii.gz',))
+    atlas_path = args.atlas_mask or find_mask(args.input, ('match_dkt_basic.nii.gz',
+                                                         'match_basic_dkt.nii.gz'))
+    reference = sitk.ReadImage(str(args.out / 'tof.nii.gz'))
+    output_to_input, transform_info = get_mask_transform(args)
     brain, brain_info = resample_selected_labels(brain_path, reference, output_to_input, brain=True)
     atlas, atlas_info = resample_selected_labels(atlas_path, reference, output_to_input)
     union = brain | atlas
@@ -137,9 +143,9 @@ def prepare_brain_roi(args, volume, affine):
     return roi, report
 
 
-def main():
-    parser = build_parser(__doc__)
-    parser.set_defaults(dicoms=None, run_name='brain_masked')
+def build_brain_parser(description=__doc__, run_name='brain_masked'):
+    parser = build_parser(description)
+    parser.set_defaults(dicoms=None, run_name=run_name)
     parser.add_argument('--input', type=Path, default=Path('static/export_dca61f5'),
                         help='Export folder containing dicoms and segmentation/alignment files.')
     parser.add_argument('--brain-mask', type=Path, help='Override brain_mask.nii.gz location.')
@@ -150,13 +156,22 @@ def main():
                                    help='Saved SimpleITK registration: aligned T2 -> raw TOF. Its inverse is used.')
     transform_options.add_argument('--masks-in-tof-space', action='store_true',
                                    help='Use identity physical transform for masks already in raw TOF space.')
-    args = parser.parse_args()
+    return parser
+
+
+def configure_brain_args(args, parser):
     if not np.isfinite(args.margin_mm) or args.margin_mm < 0:
         parser.error('margin-mm must be finite and nonnegative.')
     if args.dicoms is None:
         args.dicoms = args.input / 'dicoms'
     if args.out is None:
         args.out = Path('static/output') / args.input.resolve().name / args.run_name
+
+
+def main():
+    parser = build_brain_parser()
+    args = parser.parse_args()
+    configure_brain_args(args, parser)
     loaded = prepare_run(args, parser)
     if loaded is not None:
         volume, affine, entries = loaded

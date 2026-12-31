@@ -5,6 +5,7 @@ Convert original TOF DICOM slices to an unnormalized `tof.nii.gz`, segment brigh
 - `track_tof.py`: the original conversion and tracking pipeline.
 - `test_track_tof.py`: automated software correctness checks; it does not produce the dataset results.
 - `test_segment_tof.py`: the requested runnable brain-mask experiment. Despite the `test_` filename, this runs the pipeline on an export, using shared functions from `track_tof.py`.
+- `test_assisted_tof.py`: a second experiment that uses the imperfect exported vessel mask as bounded threshold assistance, with local contrast checks.
 
 **A single TOF scan does not contain a blood-flow time series.** The animation is geometric propagation from a chosen point, not measured circulation, velocity, arrival time, or confirmed feeding arteries. Its direction comes from your seed choice. Bright structures may include veins, fat, artifacts, or other tissues; slow/in-plane/turbulent blood may have weak signal. This is an exploratory method, not a validated clinical feeder detector.
 
@@ -78,9 +79,66 @@ static/output/
   export_dca61f5/
     brain_masked/        # new OR + margin workflow
     unmasked/            # original workflow on the same new export
+    vessel_assisted/     # imperfect vessel prior + local contrast
 ```
 
 See [SimpleITK resampling documentation](https://simpleitk.org/doxygen/latest/html/classitk_1_1simple_1_1ResampleImageFilter.html) for reference-image geometry and nearest-neighbor label interpolation.
+
+## Using the imperfect vessel mask
+
+```powershell
+python test_assisted_tof.py --input static/export_dca61f5
+```
+
+The completed run is in `static/output/export_dca61f5/vessel_assisted`. It uses the same raw DICOM conversion, brain union, 2 mm brain margin, and geometric tracker. `segmentation/vessel_mask.nii.gz` is **assistance**, not an accepted segmentation. In this export its values are 0/255, and its grid is aligned T2 space. It is converted to a binary mask and sampled onto raw TOF with the verified inverse transform and nearest neighbor.
+
+The refinement works as follows:
+
+1. Compute a local background with a Gaussian sigma of **2 mm**, accounting for voxel spacing. Local contrast is `raw TOF - background`. This is computed before masking the raw image, so the brain ROI edge does not create an artificial bright boundary. The original TOF values are preserved.
+2. Estimate a contrast cutoff from the median and `1.4826 * MAD` of local residuals inside the positive-signal brain ROI. The default multiplier is 2.5. This robust spread is a heuristic contrast scale, not measured scanner noise or a probability.
+3. Keep strong cores with `raw >= high` (103 in this run). They do not need to occur in the prior or pass the contrast gate, avoiding automatic rejection of broad bright structures. Small disconnected components are still filtered.
+4. For weaker voxels, the usual lower threshold is 82. Inside the imported prior it can fall to 65, the ROI 97th percentile. Assistance fades linearly to zero over **1 mm** outside the prior. The exact threshold is `low - weight * (low - assist_low)`; weight is bounded between 0 and 1.
+5. Every weaker voxel must also be brighter than its local background by the contrast cutoff (about 12.37 raw units here). Retain only candidate components connected to a strong core and containing at least 20 voxels. Thus a bad mask patch alone cannot create a vessel, and a weak isolated patch is not accepted solely because the prior contains it. Strong evidence can survive outside the prior.
+
+This run produces **25,823 candidate voxels**, compared with 24,488 in the previous brain-only method: 3,374 added and 2,039 removed. Of 40,630 imported-prior voxels inside the brain ROI, 19,414 are excluded. These are change counts, not confirmed corrections or accuracy measurements. A bright non-vessel structure can still survive, and a real weak vessel can still be missed. The method does not prove vessel identity or flow direction.
+
+Open **`comparison.png`** first: imported prior, previous intensity baseline, and refined result, with the same display window. Then inspect actual slices in Slicer:
+
+- `vessels.nii.gz`: refined candidate segmentation used for tracking.
+- `baseline_vessels.nii.gz`: previous brain-only segmentation for comparison.
+- `refinement_changes.nii.gz`: load as a Segmentation; **1 = kept**, **2 = added**, **3 = removed** relative to the baseline. These names describe changes, not correctness.
+- `vessel_prior_tof.nii.gz`: imported mask on the raw TOF grid, including portions outside the brain ROI for inspection. The algorithm restricts it to the ROI.
+- `prior_weight.nii.gz`: bounded threshold-assistance weight, not a vessel probability.
+- `local_contrast.nii.gz`: local residual in raw intensity units, displayed as zero outside the ROI.
+- `tof_windowed.nii.gz`: display-only 0–1 windowed brain image.
+- `propagation.gif`, `propagation_steps.nii.gz`, and `report.json`: the usual geometric animation and complete parameter record.
+
+## Window/level versus segmentation preprocessing
+
+Window/level changes visibility, not the underlying anatomy. A linear window preserves ordering inside the window; clipping below/above it discards distinctions. It does not identify which bright structures are blood vessels. The new script uses local background contrast for segmentation and keeps the windowed image **out of the algorithm**.
+
+For this export the suggested display settings are **level/center 108.5, width 111** (raw range 53–164), computed from the brain ROI's 50th and 99.9th percentiles. In Slicer, select `tof_brain`, open **Volumes → Display**, disable automatic window/level, and enter those values. For `tof_windowed`, use level 0.5 and width 1. Slicer's [Volumes module](https://slicer.readthedocs.io/en/latest/user_guide/modules/volumes.html) controls these display settings. The comparison PNG uses this window; the standard tracker GIF keeps its existing automatic display scaling.
+
+To try a different display window and a stricter local-contrast requirement in a new folder:
+
+```powershell
+python test_assisted_tof.py --contrast-sigma 3 --window-center 100 --window-width 140 --out static/output/export_dca61f5/assisted_stricter
+```
+
+Useful controls:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--vessel-prior` | Exported `vessel_mask.nii.gz` | Select another imperfect aligned label mask |
+| `--assist-low` | ROI 97th percentile, capped at `low` | Higher gives less assistance; lower may admit false positives |
+| `--prior-margin-mm` | 1 mm | How far threshold assistance extends; 0 limits it to the prior |
+| `--background-mm` | 2 mm | Gaussian background sigma; changing it changes the feature scale |
+| `--contrast-sigma` | 2.5 | Higher rejects more weak local contrast; may remove small vessels |
+| `--window-center`, `--window-width` | Automatic | Display only; always provide both |
+
+The inherited `--margin-mm` still controls the separate **brain boundary** margin. All normal seed, target, and intensity options remain available. Use `--vessel-prior` here, not `--vessel-mask` (the latter means an authoritative edited segmentation in the original pipeline).
+
+The background filter uses [SciPy's multidimensional Gaussian filter](https://docs.scipy.org/doc/scipy/reference/generated/scipy.ndimage.gaussian_filter.html). Local/adaptive intensity methods are motivated by varying vessel contrast in TOF; see [A Fast and Fully Automatic Method for Cerebrovascular Segmentation on TOF MRA](https://pmc.ncbi.nlm.nih.gov/articles/PMC3138936/). This script is a simple heuristic experiment, not an implementation or validation of that paper. [Multiscale vesselness](https://examples.itk.org/src/filtering/imagefeature/segmentbloodvessels/documentation) is another possible enhancement, but is not used in this experiment.
 
 ## What was found in this export
 
@@ -159,4 +217,4 @@ The edited mask must contain only 0/1 and match the raw TOF shape and affine exa
 - [3D cerebrovascular segmentation combining fuzzy vessel enhancement and level-sets (2013)](https://www.sciencedirect.com/science/article/pii/S0730725X12002846): malformed/small TOF vessels require more than simple brightness classification; enhancement and segmentation remain imperfect. This script implements a simpler, manually reviewable baseline, not that paper's algorithm.
 - [NiBabel DICOM orientation explanation](https://nipy.org/nibabel/dicom/dicom_orientation.html): array-axis, pixel-spacing, and patient-coordinate conventions used by the converter.
 
-Run correctness checks with `python -m unittest -v test_track_tof`. They cover oblique sorting, unequal pixel spacing, RAS coordinates, rescale precision, duplicate/missing slices, hysteresis, physical graph distances, disconnected paths, point selection, ROI-restricted thresholds/connectivity, nearest-neighbor label selection with an inverse transform and flipped axes, and physical-mm dilation. These are software checks, not validation of medical accuracy.
+Run correctness checks with `python -m unittest -v test_track_tof`. They cover oblique sorting, unequal pixel spacing, RAS coordinates, rescale precision, duplicate/missing slices, hysteresis, physical graph distances, disconnected paths, point selection, ROI-restricted thresholds/connectivity, nearest-neighbor label selection with an inverse transform and flipped axes, physical-mm dilation, rejection of unsupported prior patches, bounded prior assistance, and display-window independence. These are software checks, not validation of medical accuracy.

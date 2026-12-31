@@ -159,6 +159,52 @@ class TrackingTests(unittest.TestCase):
         self.assertFalse(margin[10, 6, 2])  # diagonal outside Euclidean radius
         np.testing.assert_array_equal(dilate_mm(mask, [0.5, 1., 3.], 0), mask)
 
+    def test_imperfect_prior_requires_signal_and_connection(self):
+        from test_assisted_tof import assisted_segment, window_image
+        raw = np.full((24, 24, 24), 10, np.float32)
+        roi = np.ones(raw.shape, bool)
+        prior = np.zeros(raw.shape, bool)
+        raw[5, 5, 5] = 200
+        raw[6:9, 5, 5] = 60  # weak branch requires prior assistance
+        prior[6:10, 5, 5] = True  # includes a bad voxel with background intensity
+        prior[18:20, 18:20, 18:20] = True  # erroneous background patch
+        raw[15, 5, 5] = 60
+        prior[15, 5, 5] = True  # plausible weak signal, but no strong connected core
+        raw[5, 15, 5] = 200  # true strong evidence absent from prior
+        raw[0, 0, 0] = 300
+        roi[0, 0, 0] = False
+        before = raw.copy()
+        refined, _, _, weight = assisted_segment(
+            raw, roi, prior, [0.5, 1., 1.5], 80, 100, 40, min_voxels=1)
+        self.assertTrue(refined[8, 5, 5])
+        self.assertFalse(refined[9, 5, 5])
+        self.assertFalse(refined[18:20, 18:20, 18:20].any())
+        self.assertFalse(refined[15, 5, 5])
+        self.assertTrue(refined[5, 15, 5])
+        self.assertFalse(refined[0, 0, 0])
+        self.assertEqual(weight[14, 5, 5], 0.5)  # 0.5 mm from isolated prior
+        self.assertEqual(weight[13, 5, 5], 0)  # 1 mm from prior
+        window_image(raw, roi, center=100, width=100)
+        window_image(raw, roi, center=30, width=20)
+        np.testing.assert_array_equal(raw, before)
+        repeated, _, _, _ = assisted_segment(
+            raw, roi, prior, [0.5, 1., 1.5], 80, 100, 40, min_voxels=1)
+        np.testing.assert_array_equal(repeated, refined)
+
+    def test_window_is_display_only_and_has_explicit_units(self):
+        from test_assisted_tof import window_image
+        raw = np.array([0, 50, 100, 150, 200], dtype=np.float32).reshape(5, 1, 1)
+        roi = np.ones(raw.shape, bool)
+        display, settings = window_image(raw, roi, center=100, width=100)
+        np.testing.assert_array_equal(display[:, 0, 0], [0, 0, 0.5, 1, 1])
+        np.testing.assert_array_equal(raw[:, 0, 0], [0, 50, 100, 150, 200])
+        self.assertEqual(settings['lower'], 50)
+        self.assertEqual(settings['upper'], 150)
+        with self.assertRaises(ValueError):
+            window_image(raw, roi, center=100)
+        with self.assertRaises(ValueError):
+            window_image(raw, roi, center=100, width=0)
+
 
 if __name__ == '__main__':
     unittest.main()
